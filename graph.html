@@ -107,7 +107,9 @@ body{
 .gedge.gedge-dim{opacity:.15;}
 
 /* nodes */
-.gnode{cursor:pointer; transition:opacity .15s;}
+.gnode{cursor:grab; transition:opacity .15s;}
+.gnode.dragging{cursor:grabbing;}
+.gnode.dragging .gnode-rect{filter:drop-shadow(0 4px 10px rgba(0,0,0,.35));}
 .gnode:focus-visible{outline:2px solid var(--accent); outline-offset:2px; border-radius:9px;}
 .gnode-rect{fill:var(--card-bg); stroke-width:2px; transition:fill .12s,opacity .15s;}
 .gnode:hover .gnode-rect{fill:var(--card-hover);}
@@ -526,6 +528,41 @@ const viewBoxStr = (vs) => `${vs.x} ${vs.y} ${vs.width} ${vs.height}`;
 const MARKER = { neutral:"aNeutral", cleared:"aCleared", blocking:"aBlocking", up:"aUp", down:"aDown" };
 const mref = (k) => "url(#" + MARKER[k] + ")";
 
+let currentPositions = new Map();  // live node positions (mutated by dragging)
+let clickSuppressed = false;       // a drag must not also toggle selection
+
+// cubic-bezier path between two node boxes (extracted so dragging can recompute it live)
+function edgePathD(fp, tp){
+  const sx = fp.x + fp.w, sy = fp.y + fp.h/2, tx = tp.x, ty = tp.y + tp.h/2;
+  const delta = tx - sx, bend = Math.max(58, Math.abs(delta) * 0.42);
+  return delta >= 0
+    ? `M ${sx} ${sy} C ${sx+bend} ${sy}, ${tx-bend} ${ty}, ${tx} ${ty}`
+    : `M ${sx} ${sy} C ${sx+bend} ${sy}, ${tx-bend} ${ty-80}, ${tx} ${ty}`;
+}
+
+// bounding box of the CURRENT node positions, so Reset view and Export follow nodes
+// that have been dragged around.
+function contentBounds(){
+  if (!currentPositions.size) return { ...initialView };
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of currentPositions.values()){
+    minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
+    maxX = Math.max(maxX, p.x + p.w); maxY = Math.max(maxY, p.y + p.h);
+  }
+  const m = 56;
+  return { x: minX - m, y: minY - m, width: (maxX - minX) + 2*m, height: (maxY - minY) + 2*m };
+}
+
+// Convert a client (screen) point to SVG user coordinates. The viewBox is scaled
+// with 'xMidYMid meet', so it's a UNIFORM scale with letterbox padding — getting
+// this right is what makes a dragged node track the cursor 1:1 (no lag).
+function clientToUser(clientX, clientY, rect){
+  const s = Math.min((rect.width || 1) / viewState.width, (rect.height || 1) / viewState.height) || 1;
+  const ox = (rect.width  - viewState.width  * s) / 2;
+  const oy = (rect.height - viewState.height * s) / 2;
+  return { x: viewState.x + (clientX - rect.left - ox) / s, y: viewState.y + (clientY - rect.top - oy) / s, s };
+}
+
 function setData(raw){
   MODEL = normalize(raw);
   $("title").textContent = MODEL.title;
@@ -551,6 +588,7 @@ function render(){
   const { nodes, edges, positions, width, height, laneY } = computeLayout(MODEL.nodes, MODEL.edges);
   const byId = MODEL.byId;
   const doneStatus = MODEL.doneStatus;
+  currentPositions = positions;   // expose for dragging / Reset / Export
 
   initialView = { x:0, y:0, width, height };
   if (!panZoomInstalled) viewState = { ...initialView };
@@ -588,11 +626,7 @@ function render(){
   for (const e of edges){
     const fp = positions.get(e.from), tp = positions.get(e.to);
     if (!fp || !tp) continue;
-    const sx = fp.x + fp.w, sy = fp.y + fp.h/2, tx = tp.x, ty = tp.y + tp.h/2;
-    const delta = tx - sx; const bend = Math.max(58, Math.abs(delta)*0.42);
-    const d = delta >= 0
-      ? `M ${sx} ${sy} C ${sx+bend} ${sy}, ${tx-bend} ${ty}, ${tx} ${ty}`
-      : `M ${sx} ${sy} C ${sx+bend} ${sy}, ${tx-bend} ${ty-80}, ${tx} ${ty}`;
+    const d = edgePathD(fp, tp);
     const fromNode = byId.get(e.from);
     let cls, marker;
     if (!MODEL.hasStatus){ cls = "gedge gedge-neutral"; marker = mref("neutral"); }
@@ -601,6 +635,21 @@ function render(){
     const path = svg("path", { d, class:cls, "marker-end":marker, "data-from":e.from, "data-to":e.to });
     edgeGroup.append(path); edgeEls.set(e, path);
   }
+
+  // index edges by the nodes they touch, so a dragged node's edges follow it live
+  const edgesByNode = new Map();
+  for (const [e, pathEl] of edgeEls){
+    for (const id of [e.from, e.to]){
+      if (!edgesByNode.has(id)) edgesByNode.set(id, []);
+      edgesByNode.get(id).push({ e, pathEl });
+    }
+  }
+  const updateEdgesFor = (id) => {
+    for (const { e, pathEl } of (edgesByNode.get(id) || [])){
+      const fp = positions.get(e.from), tp = positions.get(e.to);
+      if (fp && tp) pathEl.setAttribute("d", edgePathD(fp, tp));
+    }
+  };
 
   const nodeEls = new Map();
   for (const n of nodes){
@@ -639,8 +688,37 @@ function render(){
 
     nodeGroup.append(g); nodeEls.set(n.id, g);
 
+    // drag the node to reposition it; its edges follow. A real drag suppresses the
+    // click so it doesn't also toggle selection.
+    g.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault(); ev.stopPropagation();   // don't pan, don't text-select
+      clickSuppressed = false;
+      const rect = s.getBoundingClientRect();
+      const u0 = clientToUser(ev.clientX, ev.clientY, rect);
+      const grabX = pos.x - u0.x, grabY = pos.y - u0.y;   // cursor→node offset, in user units
+      let moved = false;
+      g.classList.add("dragging");
+      const move = (e) => {
+        if (!moved && Math.abs(e.clientX - ev.clientX) + Math.abs(e.clientY - ev.clientY) > 3) moved = true;
+        const u = clientToUser(e.clientX, e.clientY, rect);   // keep the grabbed point under the cursor
+        pos.x = u.x + grabX; pos.y = u.y + grabY;
+        g.setAttribute("transform", `translate(${pos.x}, ${pos.y})`);
+        updateEdgesFor(n.id);
+      };
+      const up = () => {
+        document.removeEventListener("mousemove", move);
+        document.removeEventListener("mouseup", up);
+        g.classList.remove("dragging");
+        if (moved) clickSuppressed = true;
+      };
+      document.addEventListener("mousemove", move);
+      document.addEventListener("mouseup", up);
+    });
+
     g.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      if (clickSuppressed){ clickSuppressed = false; return; }   // ignore the click that ends a drag
       selectedId = (selectedId === n.id) ? null : n.id;
       applyFocus(nodeEls, edgeEls, edges, byId);
       if (selectedId != null) renderDetail(n, edges, byId); else clearDetail();
@@ -809,12 +887,12 @@ function installPanZoom(s, panSurface){
   s.addEventListener("wheel", (ev) => {
     ev.preventDefault();
     const r = s.getBoundingClientRect(); if (!r.width || !r.height) return;
-    const px = (ev.clientX - r.left)/r.width, py = (ev.clientY - r.top)/r.height;
-    const ax = viewState.x + px*viewState.width, ay = viewState.y + py*viewState.height;
+    const before = clientToUser(ev.clientX, ev.clientY, r);   // user point under the cursor
     const factor = ev.deltaY < 0 ? 0.9 : 1.1;
-    const nw = Math.min(Math.max(260, viewState.width*factor), 6000);
-    const nh = Math.min(Math.max(180, viewState.height*factor), 4000);
-    viewState.x = ax - px*nw; viewState.y = ay - py*nh; viewState.width = nw; viewState.height = nh;
+    viewState.width  = Math.min(Math.max(260, viewState.width  * factor), 6000);
+    viewState.height = Math.min(Math.max(180, viewState.height * factor), 4000);
+    const after = clientToUser(ev.clientX, ev.clientY, r);    // where it moved to after resizing
+    viewState.x += before.x - after.x; viewState.y += before.y - after.y;  // re-anchor under cursor
     setViewBox();
   }, { passive:false });
   s.addEventListener("mousedown", (ev) => {
@@ -824,19 +902,23 @@ function installPanZoom(s, panSurface){
   s.addEventListener("mousemove", (ev) => {
     if (!dragState) return;
     const r = s.getBoundingClientRect(); if (!r.width || !r.height) return;
-    viewState.x = dragState.viewX - ((ev.clientX - dragState.startX)*viewState.width)/r.width;
-    viewState.y = dragState.viewY - ((ev.clientY - dragState.startY)*viewState.height)/r.height;
+    const sc = Math.min(r.width/viewState.width, r.height/viewState.height) || 1;  // uniform px-per-unit
+    viewState.x = dragState.viewX - (ev.clientX - dragState.startX)/sc;
+    viewState.y = dragState.viewY - (ev.clientY - dragState.startY)/sc;
     setViewBox();
   });
   s.addEventListener("mouseup", () => { dragState = null; });
   s.addEventListener("mouseleave", () => { dragState = null; });
 }
 
-// ---------- loaders ----------
+// ---------- loaders (loaded graph is remembered across refreshes) ----------
+const GRAPH_KEY = "graphman.graph";
 function loadText(text){
   let obj;
   try { obj = JSON.parse(text); } catch (e){ throw new Error("invalid JSON: " + e.message); }
   setData(obj);
+  // remember it so a refresh restores this graph instead of the sample
+  try { localStorage.setItem(GRAPH_KEY, text); } catch (e) { /* quota / file:// — still renders, just won't persist */ }
 }
 function loadFile(file){
   const reader = new FileReader();
@@ -873,8 +955,8 @@ $("pasteLoad").onclick = () => {
 };
 
 // reset + sample + schema
-$("resetBtn").onclick = () => { viewState = { ...initialView }; $("svg").setAttribute("viewBox", viewBoxStr(viewState)); };
-$("sampleBtn").onclick = () => setData(SAMPLE);
+$("resetBtn").onclick = () => { viewState = contentBounds(); $("svg").setAttribute("viewBox", viewBoxStr(viewState)); };
+$("sampleBtn").onclick = () => { setData(SAMPLE); try { localStorage.removeItem(GRAPH_KEY); } catch (e) {} }; // reset to the demo
 $("schemaBtn").onclick = () => { $("schemaText").textContent = JSON.stringify(SAMPLE, null, 2); $("schemaOverlay").classList.remove("hidden"); };
 $("schemaClose").onclick = () => $("schemaOverlay").classList.add("hidden");
 $("schemaCopy").onclick = () => { navigator.clipboard?.writeText(JSON.stringify(SAMPLE, null, 2)); };
@@ -923,7 +1005,7 @@ function exportCSS(){
 // Serialize the FULL graph (ignoring current pan/zoom and any selection) as a
 // self-contained SVG string suitable for dropping into a report.
 function buildExportSVG(){
-  const view = initialView;
+  const view = contentBounds();
   const clone = $("svg").cloneNode(true);
   clone.setAttribute("viewBox", viewBoxStr(view));
   clone.setAttribute("width", Math.round(view.width));
@@ -967,7 +1049,7 @@ function exportSVG(){
   downloadBlob(new Blob([buildExportSVG()], { type: "image/svg+xml;charset=utf-8" }), fileBase() + ".svg");
 }
 function exportPNG(){
-  const view = initialView;
+  const view = contentBounds();
   const w = Math.max(1, Math.round(view.width)), h = Math.max(1, Math.round(view.height));
   const scale = Math.max(1, Math.min(2, 8192 / Math.max(w, h))); // crisp, but stay within canvas limits
   const url = URL.createObjectURL(new Blob([buildExportSVG()], { type: "image/svg+xml;charset=utf-8" }));
@@ -1035,10 +1117,19 @@ const SAMPLE = {
   ]
 };
 
-// boot: apply the remembered theme, then render the embedded sample. Replace it
-// via Load file / drag-drop / Paste. (No fetch() — pure file:// artifact.)
+// boot: apply the remembered theme, then restore the last loaded graph (it
+// survives a refresh via localStorage); fall back to the embedded sample.
+// (No fetch() — pure file:// artifact.)
 (function(){ let t = "dark"; try { t = localStorage.getItem("graphman.theme") || "dark"; } catch (e) {} applyTheme(t); })();
-setData(SAMPLE);
+(function(){
+  let saved = null;
+  try { saved = localStorage.getItem(GRAPH_KEY); } catch (e) {}
+  if (saved){
+    try { loadText(saved); return; }                                  // restore exactly what you last loaded
+    catch (e){ try { localStorage.removeItem(GRAPH_KEY); } catch (e2) {} }  // drop a corrupt save, fall through
+  }
+  setData(SAMPLE);
+})();
 </script>
 </body>
 </html>

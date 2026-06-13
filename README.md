@@ -12,15 +12,17 @@ Download `graph.html` and **double-click it.** That's the whole install — it r
 
 It starts on a built-in sample so you can poke at it first. To load your own,
 **drag a `.json` onto the page** — or use the **Import** menu (Load file, Paste
-JSON, or the data schema).
+JSON, or the data schema). Whatever you load is remembered — **refresh and it's
+still there** (Import → Load sample resets back to the demo).
 
 ## Click anything
 
 ![Inspect a node, in light mode](docs/detail.png)
 
 Click a node to trace its chain — prerequisites light up one way, everything it
-unblocks the other. Scroll to zoom, drag to pan, press `r` to reset. (Shown
-above in light mode — there's a one-click **light / dark** toggle in the corner.)
+unblocks the other. **Drag a node** to rearrange the layout (its edges follow);
+drag the background to pan, scroll to zoom, press `r` to refit. (Shown above in
+light mode — there's a one-click **light / dark** toggle in the corner.)
 
 ## Put it in a report
 
