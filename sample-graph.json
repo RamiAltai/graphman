@@ -1,0 +1,22 @@
+{
+  "title": "Sample pipeline",
+  "doneStatus": "done",
+  "groupLabels": ["Urgent", "High", "Normal", "Low"],
+  "nodes": [
+    { "id": "scope",  "label": "Confirm scope & ROE",     "sublabel": "eng-1", "status": "done",    "group": 1, "meta": { "owner": "you" } },
+    { "id": "recon",  "label": "Passive recon",            "sublabel": "eng-2", "status": "done",    "group": 2 },
+    { "id": "api",    "label": "API surface discovery",    "sublabel": "eng-3", "status": "doing",   "group": 2 },
+    { "id": "enum",   "label": "Web enumeration",          "sublabel": "eng-4", "status": "todo",    "group": 2 },
+    { "id": "authz",  "label": "Access-control testing",   "sublabel": "eng-5", "status": "blocked", "group": 0, "meta": { "note": "needs creds" } },
+    { "id": "report", "label": "Assemble report",          "sublabel": "eng-6", "status": "todo",    "group": 3 },
+    { "id": "standalone", "label": "Update tooling notes", "sublabel": "eng-7", "status": "todo",    "group": 3 }
+  ],
+  "edges": [
+    { "from": "scope", "to": "recon" },
+    { "from": "scope", "to": "api" },
+    { "from": "recon", "to": "enum" },
+    { "from": "api",   "to": "authz" },
+    { "from": "enum",  "to": "authz" },
+    { "from": "authz", "to": "report" }
+  ]
+}
